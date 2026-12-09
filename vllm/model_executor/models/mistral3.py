@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Annotated, Any, Literal, TypeAlias, cast
 
@@ -38,6 +39,8 @@ from vllm.multimodal.processing import (
     PromptUpdateDetails,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.tokenizers.mistral import MistralTokenizer
+from vllm.transformers_utils.processor import cached_processor_from_config
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
@@ -257,6 +260,20 @@ class Mistral3ProcessingInfo(BaseProcessingInfo):
         return Mistral3HFEncoderInfo(self.get_hf_config(), image_size)
 
     def get_hf_processor(self, **kwargs: object) -> PixtralProcessor:
+        tokenizer = self.ctx.get_tokenizer()
+        if isinstance(tokenizer, MistralTokenizer) and tokenizer.version >= 15:
+            # Tekken encodes control tokens through the instruct protocol, while
+            # PixtralProcessor expands raw [IMG] strings before that protocol is
+            # applied. Use the checkpoint's ID-compatible HF tokenizer only for
+            # multimodal placeholder expansion.
+            merged_kwargs = self.ctx.get_merged_mm_kwargs(kwargs)
+            merged_kwargs.pop("tokenizer", None)
+            return cached_processor_from_config(
+                self.ctx.model_config,
+                processor_cls=PixtralProcessor,
+                **merged_kwargs,
+            )
+
         return self.ctx.get_hf_processor(PixtralProcessor, **kwargs)
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
@@ -308,6 +325,123 @@ class Mistral3DummyInputsBuilder(BaseDummyInputsBuilder):
 
 
 class Mistral3MultiModalProcessor(BaseMultiModalProcessor[Mistral3ProcessingInfo]):
+    def _postprocess_prompt(self, prompt: list[int]) -> list[int]:
+        """Normalize the image placeholders of prompts encoded by Tekken v15+.
+
+        Tekken keeps its control tokens outside of the BPE vocabulary, so
+        ``encode`` turns a raw ``[IMG]`` into ordinary word pieces, while the
+        checkpoint's HF tokenizer maps it to the image token ID. The dummy
+        prompt created while the engine starts up is such a raw text. Prompts
+        built by the Mistral chat template go the other way round: they
+        already contain a fully expanded image grid. Normalize both to the
+        single image token that the prompt updates are matched against.
+        """
+        tokenizer = self.info.get_tokenizer()
+        if not (isinstance(tokenizer, MistralTokenizer) and tokenizer.version >= 15):
+            return prompt
+
+        processor = self.info.get_hf_processor()
+        vocab = tokenizer.get_vocab()
+        image_token_id = vocab[processor.image_token]
+        image_break_id = vocab[processor.image_break_token]
+        image_end_id = vocab[processor.image_end_token]
+
+        def grid_end(start: int) -> int | None:
+            """End of the image grid starting at ``start``, or ``None``.
+
+            A grid consists of equally long rows of image tokens, separated by
+            image break tokens and terminated by an image end token.
+            """
+            position = start
+            width = -1
+            while True:
+                row_start = position
+                while position < len(prompt) and prompt[position] == image_token_id:
+                    position += 1
+                row_width = position - row_start
+                if row_width == 0 or (width >= 0 and row_width != width):
+                    return None
+                width = row_width
+                if position >= len(prompt):
+                    return None
+                marker = prompt[position]
+                position += 1
+                if marker == image_end_id:
+                    return position
+                if marker != image_break_id:
+                    return None
+
+        # Fold the grids of the chat template back into single placeholders so
+        # that they are expanded once, from the processed image itself.
+        collapsed = prompt
+        index = 0
+        while index < len(prompt):
+            if prompt[index] == image_token_id:
+                end = grid_end(index)
+                if end is not None:
+                    if collapsed is prompt:
+                        collapsed = prompt[:index]
+                    collapsed.append(image_token_id)
+                    index = end
+                    continue
+            if collapsed is not prompt:
+                collapsed.append(prompt[index])
+            index += 1
+        if image_token_id in collapsed:
+            return collapsed
+
+        # Longest first so that "[IMG]" never splits "[IMG_BREAK]".
+        control_token_strs = sorted(
+            (
+                processor.image_end_token,
+                processor.image_break_token,
+                processor.image_token,
+            ),
+            key=len,
+            reverse=True,
+        )
+        control_ids = {vocab[token]: token for token in control_token_strs}
+
+        from mistral_common.tokens.tokenizers.tekken import SpecialTokenPolicy
+
+        tekken = tokenizer.tokenizer
+        num_special_tokens = tekken.num_special_tokens
+        token_ids = {token: token_id for token_id, token in control_ids.items()}
+        # The capturing group makes re.split() keep the matched placeholders.
+        control_pattern = re.compile(
+            "(" + "|".join(re.escape(token) for token in control_token_strs) + ")"
+        )
+
+        def restore(run: list[int]) -> list[int]:
+            if not run:
+                return []
+            text = tekken.decode(run, special_token_policy=SpecialTokenPolicy.KEEP)
+            if not control_pattern.search(text):
+                return run
+            restored: list[int] = []
+            for segment in control_pattern.split(text):
+                if not segment:
+                    continue
+                if segment in token_ids:
+                    restored.append(token_ids[segment])
+                else:
+                    restored.extend(tekken.encode(segment, bos=False, eos=False))
+            return restored
+
+        restored_prompt: list[int] = []
+        run: list[int] = []
+        for token_id in collapsed:
+            if token_id < num_special_tokens:
+                # Control tokens are kept as they are; only the word pieces
+                # between them can spell out a raw image placeholder.
+                restored_prompt.extend(restore(run))
+                run = []
+                restored_prompt.append(token_id)
+            else:
+                run.append(token_id)
+        restored_prompt.extend(restore(run))
+        return restored_prompt
+
     def _postprocess_hf_mm_data(
         self,
         mm_data: Mapping[str, object],
@@ -513,9 +647,13 @@ class Mistral3ForConditionalGeneration(
             )
 
         with self._mark_language_model(vllm_config):
+            architectures = None
+            if config.text_config.model_type == "mistral4":
+                architectures = ["Mistral4ForCausalLM"]
             self.language_model = init_vllm_registered_model(
                 vllm_config=vllm_config,
                 hf_config=config.text_config,
+                architectures=architectures,
                 prefix=maybe_prefix(prefix, "language_model"),
             )
 
